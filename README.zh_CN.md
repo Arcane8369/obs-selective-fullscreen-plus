@@ -98,16 +98,21 @@
 
 ## 安装
 
-把整个目录复制到 OBS 的插件搜索路径，然后重启 OBS：
+从 [Releases](https://github.com/Arcane8369/obs-selective-fullscreen/releases) 下载压缩包——当前发布的是
+**不稳定版（pre-release）**——解压到 OBS 的插件搜索路径，然后重启 OBS：
 
 ```
 C:\ProgramData\obs-studio\plugins\
 └── obs-selective-fullscreen-plus\
-    ├── obs-selective-fullscreen-plus.dll
+    ├── bin\64bit\obs-selective-fullscreen-plus.dll
     └── data\locale\{en-US,zh-CN}.ini
 ```
 
-便携版 OBS 使用 `<OBS>\plugins\obs-selective-fullscreen-plus\`，目录结构相同。
+`bin\64bit\` 是 OBS 官方插件包的经典布局，loader 优先在这里找 dll，旧版 OBS 也能识别；
+只有根目录直接放 dll 的新布局反而是较新版本才支持。
+
+便携版 OBS 使用 `<OBS>\plugins\obs-selective-fullscreen-plus\`，目录结构相同。自己构建时
+`cmake --install` 产出的也是同一套布局。
 
 在 **帮助 → 日志文件 → 查看当前日志** 中确认加载成功：
 
@@ -182,6 +187,14 @@ cmake --preset release -DOBS_INSTALL_DIR="D:/.../OBS Studio" -DOBS_SOURCE_DIR="D
 `cmake/FindOBS.cmake` 依次查找环境变量 `OBS_SOURCE_DIR`、`_deps/`、同级项目目录。
 导入库由 `tools/gen-import-lib.ps1` 从 `dumpbin /exports obs.dll` 现场生成——OBS 安装包不含 `.lib`。
 
+打包发布用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.3.0-unstable.1
+```
+
+产物在 `release/`，解压即得到上面那套 `bin\64bit` + `data\locale` 结构。
+
 插件使用 **静态 CRT（`/MT`）** 链接，因此不依赖特定版本的 `vcruntime140.dll`。
 
 ### 测试工具
@@ -218,6 +231,7 @@ cmake --build build/release --config Release --target window-probe
 
 | 项 | 状态 |
 |---|---|
+| **首个版本 `0.3.0-unstable.1`** | ✅ 已作为 pre-release 发布 |
 | 工具窗口支持 | ✅ 已实现，并对真实游戏界面窗口验证通过 |
 | OBS 33.0.1 构建 | ✅ 已实现（out-of-tree，静态 CRT） |
 | 会话首帧诊断 | ✅ 已实现 |

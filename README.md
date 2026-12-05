@@ -101,16 +101,21 @@ identical to upstream.
 
 ## Installation
 
-Copy the folder into OBS's plugin search path and restart OBS:
+Download the archive from [Releases](https://github.com/Arcane8369/obs-selective-fullscreen/releases) — the
+current release is an **unstable pre-release** — and extract it into OBS's plugin search path, then restart OBS:
 
 ```
 C:\ProgramData\obs-studio\plugins\
 └── obs-selective-fullscreen-plus\
-    ├── obs-selective-fullscreen-plus.dll
+    ├── bin\64bit\obs-selective-fullscreen-plus.dll
     └── data\locale\{en-US,zh-CN}.ini
 ```
 
-Portable OBS uses `<OBS>\plugins\obs-selective-fullscreen-plus\` with the same layout.
+`bin\64bit\` is the classic layout used by official OBS plugin packages: the loader looks there first, so older
+OBS versions work too. Putting the DLL straight into the plugin's root is the newer, less compatible variant.
+
+Portable OBS uses `<OBS>\plugins\obs-selective-fullscreen-plus\` with the same layout, which is also what
+`cmake --install` produces.
 
 Verify it loaded via **Help → Log Files → View Current Log**:
 
@@ -188,6 +193,14 @@ The import library is produced by `tools/gen-import-lib.ps1` from `dumpbin /expo
 
 The plugin is linked with a **static CRT (`/MT`)** so it never depends on a specific `vcruntime140.dll`.
 
+To produce a distributable archive:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.3.0-unstable.1
+```
+
+The zip lands in `release/` and unpacks to the `bin\64bit` + `data\locale` layout shown above.
+
 ### Tests
 
 Standalone helpers, none of which require OBS or a game:
@@ -223,6 +236,7 @@ cmake --build build/release --config Release --target window-probe
 
 | Item | State |
 |---|---|
+| **First release `0.3.0-unstable.1`** | ✅ published as a pre-release |
 | Tool window support | ✅ implemented and verified against a real game UI window |
 | OBS 33.0.1 build | ✅ implemented (out-of-tree, static CRT) |
 | Per-session frame diagnostic | ✅ implemented |

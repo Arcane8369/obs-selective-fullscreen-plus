@@ -83,10 +83,14 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
-# 安装布局：OBS 33 的插件包约定（PluginModuleLoader_Windows.cpp）
+# 安装布局：插件包目录，dll 放在 bin/64bit/ 下
 #
-#   <prefix>/obs-studio/plugins/<Plugin>/<Plugin>.dll
+#   <prefix>/obs-studio/plugins/<Plugin>/bin/64bit/<Plugin>.dll
 #   <prefix>/obs-studio/plugins/<Plugin>/data/locale/*.ini
+#
+# 这是 OBS 官方插件包的经典布局（loader 先找 bin/64bit 再找根目录），
+# 从 OBS 27 到 33 都能识别，旧版 OBS 同样可用。根目录直接放 dll 的新布局
+# 只有较新的 OBS 支持，所以这里以兼容性优先。
 #
 # 于是 `cmake --install ... --prefix "C:/ProgramData"` 落到
 #   C:\ProgramData\obs-studio\plugins\obs-selective-fullscreen-plus\
@@ -95,8 +99,8 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 set(SSF_BUNDLE_DIR "obs-studio/plugins/obs-selective-fullscreen-plus")
 
 install(TARGETS ${PROJECT_NAME}
-    RUNTIME DESTINATION "${SSF_BUNDLE_DIR}"
-    LIBRARY DESTINATION "${SSF_BUNDLE_DIR}"
+    RUNTIME DESTINATION "${SSF_BUNDLE_DIR}/bin/64bit"
+    LIBRARY DESTINATION "${SSF_BUNDLE_DIR}/bin/64bit"
 )
 
 install(DIRECTORY data/
@@ -112,10 +116,12 @@ if(SSF_INSTALL_TO_SYSTEM)
     set(SSF_PROGRAM_DATA "$ENV{ProgramData}" CACHE PATH "%ProgramData% 路径")
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory
+                "${SSF_PROGRAM_DATA}/obs-studio/plugins/obs-selective-fullscreen-plus/bin/64bit"
+        COMMAND ${CMAKE_COMMAND} -E make_directory
                 "${SSF_PROGRAM_DATA}/obs-studio/plugins/obs-selective-fullscreen-plus/data/locale"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:${PROJECT_NAME}>"
-                "${SSF_PROGRAM_DATA}/obs-studio/plugins/obs-selective-fullscreen-plus/obs-selective-fullscreen-plus.dll"
+                "${SSF_PROGRAM_DATA}/obs-studio/plugins/obs-selective-fullscreen-plus/bin/64bit/obs-selective-fullscreen-plus.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/data/locale"
                 "${SSF_PROGRAM_DATA}/obs-studio/plugins/obs-selective-fullscreen-plus/data/locale"
