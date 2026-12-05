@@ -1,0 +1,7 @@
+# Selective Fullscreen+ 首个可用版本 — OBS 便携模式实测日志
+# 目标窗口: tool-window-fixture.exe 创建的 WS_EX_TOOLWINDOW 顶层窗口
+
+114:21:39:43.791: [obs-selective-fullscreen-plus] plugin loaded successfully (version 0.3.0)
+148:21:39:43.848:     obs-selective-fullscreen-plus.dll
+194:21:39:44.003: [obs-selective-fullscreen-plus] include tool windows: on
+201:21:39:44.277: [obs-selective-fullscreen-plus] capture started for window 0000000000171C96

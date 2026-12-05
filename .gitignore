@@ -7,6 +7,10 @@
 !/cmake
 !/data
 !/src
+!/include
+!/tools
+!/tests
+!/docs
 !.clang-format
 !.gersemirc
 !.gitignore
@@ -15,6 +19,7 @@
 !CMakePresets.json
 !LICENSE
 !README.md
+!README.zh_CN.md
 
 # Exclude lock files
 *.lock.json
@@ -24,3 +29,6 @@
 
 # Exclude CMake build number cache
 /cmake/.CMakeBuildNumber
+
+# 截图可能包含桌面内容（浏览器标签、聊天窗口等），不入库
+/docs/evidence/*.png

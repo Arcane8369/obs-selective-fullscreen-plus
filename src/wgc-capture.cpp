@@ -48,10 +48,12 @@ namespace {
 
 /* Wrap OBS's D3D11 device as a WinRT IDirect3DDevice; also hand out the
  * immediate context used for frame copies. Cached for the process. */
-bool get_shared_device(IDirect3DDevice &winrt_device, winrt::com_ptr<ID3D11DeviceContext> &context)
+bool get_shared_device(IDirect3DDevice &winrt_device, winrt::com_ptr<ID3D11Device> &d3d_device,
+		       winrt::com_ptr<ID3D11DeviceContext> &context)
 {
 	static std::mutex mutex;
 	static IDirect3DDevice cached_device{nullptr};
+	static winrt::com_ptr<ID3D11Device> cached_d3d;
 	static winrt::com_ptr<ID3D11DeviceContext> cached_context;
 	static bool failed = false;
 
@@ -60,6 +62,7 @@ bool get_shared_device(IDirect3DDevice &winrt_device, winrt::com_ptr<ID3D11Devic
 		return false;
 	if (cached_device) {
 		winrt_device = cached_device;
+		d3d_device = cached_d3d;
 		context = cached_context;
 		return true;
 	}
@@ -83,6 +86,7 @@ bool get_shared_device(IDirect3DDevice &winrt_device, winrt::com_ptr<ID3D11Devic
 
 		cached_device = inspectable.as<IDirect3DDevice>();
 		d3d11->GetImmediateContext(cached_context.put());
+		d3d11->QueryInterface(__uuidof(ID3D11Device), cached_d3d.put_void());
 	} catch (const winrt::hresult_error &error) {
 		obs_log(LOG_ERROR, "Failed to wrap D3D11 device for WGC: 0x%08X", (unsigned)error.code().value);
 		failed = true;
@@ -90,6 +94,7 @@ bool get_shared_device(IDirect3DDevice &winrt_device, winrt::com_ptr<ID3D11Devic
 	}
 
 	winrt_device = cached_device;
+	d3d_device = cached_d3d;
 	context = cached_context;
 	return true;
 }
@@ -138,6 +143,7 @@ bool cursor_toggle_supported()
 
 struct WgcWindowCapture::Impl : std::enable_shared_from_this<WgcWindowCapture::Impl> {
 	IDirect3DDevice device{nullptr};
+	winrt::com_ptr<ID3D11Device> d3d_device;
 	winrt::com_ptr<ID3D11DeviceContext> context;
 	GraphicsCaptureItem item{nullptr};
 	Direct3D11CaptureFramePool frame_pool{nullptr};
@@ -155,6 +161,52 @@ struct WgcWindowCapture::Impl : std::enable_shared_from_this<WgcWindowCapture::I
 	uint32_t texture_height = 0;
 
 	SizeInt32 pool_size{};
+
+	/* One-shot diagnostic: a WGC session can be established while the frames
+	 * themselves are black (DRM-protected windows, or a window that never
+	 * paints). Reading the first frame back once tells the two apart. */
+	bool probed = false;
+
+	void probe_first_frame(ID3D11Texture2D *source, uint32_t width, uint32_t height)
+	{
+		D3D11_TEXTURE2D_DESC desc{};
+		source->GetDesc(&desc);
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		desc.BindFlags = 0;
+		desc.MiscFlags = 0;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+
+		winrt::com_ptr<ID3D11Texture2D> staging;
+		if (!d3d_device || FAILED(d3d_device->CreateTexture2D(&desc, nullptr, staging.put())))
+			return;
+
+		context->CopyResource(staging.get(), source);
+
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (FAILED(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)))
+			return;
+
+		size_t total = 0;
+		size_t non_black = 0;
+		for (uint32_t y = 0; y < height; y += 8) {
+			const BYTE *row = static_cast<const BYTE *>(mapped.pData) +
+					  (size_t)y * mapped.RowPitch;
+			for (uint32_t x = 0; x < width; x += 8) {
+				const BYTE *pixel = row + (size_t)x * 4;
+				++total;
+				if ((pixel[0] | pixel[1] | pixel[2]) != 0)
+					++non_black;
+			}
+		}
+
+		context->Unmap(staging.get(), 0);
+
+		const double percent = total ? (100.0 * (double)non_black / (double)total) : 0.0;
+		obs_log(LOG_INFO, "first frame: %ux%u, non-black %.2f%%%s", width, height, percent,
+			(percent < 0.01) ? " (all black - nothing is being painted?)" : "");
+	}
 
 	void on_frame(const Direct3D11CaptureFramePool &pool)
 	{
@@ -190,6 +242,10 @@ struct WgcWindowCapture::Impl : std::enable_shared_from_this<WgcWindowCapture::I
 				D3D11_BOX box{0, 0, 0, copy_width, copy_height, 1};
 				context->CopySubresourceRegion(destination, 0, 0, 0, 0, source.get(), 0, &box);
 			}
+			if (!probed) {
+				probed = true;
+				probe_first_frame(source.get(), copy_width, copy_height);
+			}
 		}
 		obs_leave_graphics();
 
@@ -221,8 +277,9 @@ WgcWindowCapture::WgcWindowCapture(HWND hwnd, bool capture_cursor) : hwnd_(hwnd)
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
 	IDirect3DDevice device{nullptr};
+	winrt::com_ptr<ID3D11Device> d3d_device;
 	winrt::com_ptr<ID3D11DeviceContext> context;
-	if (!get_shared_device(device, context))
+	if (!get_shared_device(device, d3d_device, context))
 		return;
 
 	try {
@@ -238,6 +295,7 @@ WgcWindowCapture::WgcWindowCapture(HWND hwnd, bool capture_cursor) : hwnd_(hwnd)
 
 		auto impl = std::make_shared<Impl>();
 		impl->device = device;
+		impl->d3d_device = d3d_device;
 		impl->context = context;
 		impl->item = item;
 

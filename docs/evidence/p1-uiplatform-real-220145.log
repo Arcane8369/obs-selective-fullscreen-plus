@@ -1,0 +1,8 @@
+# Selective Fullscreen+ — 真窗口（终末地 UIPlatform）实测日志
+# 目标: hwnd=0x002A095E  class=Qt5158QWindowToolSaveBits  exe=PlatformProcess.exe
+# 窗口: 1537x865 @ (523,197)  ExStyle=0x00080080 (WS_EX_TOOLWINDOW)
+
+112:22:01:06.198: [obs-selective-fullscreen-plus] plugin loaded successfully (version 0.3.0)
+192:22:01:06.497: [obs-selective-fullscreen-plus] include tool windows: on
+199:22:01:06.864: [obs-selective-fullscreen-plus] capture started for window 00000000002A095E
+200:22:01:06.873: [obs-selective-fullscreen-plus] first frame: 1921x1081, non-black 74.25%

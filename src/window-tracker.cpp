@@ -58,8 +58,11 @@ bool query_process_image(DWORD pid, std::wstring &path)
 	return true;
 }
 
-/* Top-level windows that could belong to an application the user selected. */
-bool window_is_candidate(HWND hwnd)
+/* Top-level windows that could belong to an application the user selected.
+ * `allow_tool_windows` drops exactly one of the four rejections: the
+ * WS_EX_TOOLWINDOW one. Invisible, child and zero-size windows are still
+ * rejected, because compositing them adds nothing but stray pixels. */
+bool window_is_candidate(HWND hwnd, bool allow_tool_windows)
 {
 	if (!IsWindowVisible(hwnd))
 		return false;
@@ -68,9 +71,11 @@ bool window_is_candidate(HWND hwnd)
 	if (style & WS_CHILD)
 		return false;
 
-	const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-	if (ex_style & WS_EX_TOOLWINDOW)
-		return false;
+	if (!allow_tool_windows) {
+		const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		if (ex_style & WS_EX_TOOLWINDOW)
+			return false;
+	}
 
 	RECT rect;
 	if (!GetWindowRect(hwnd, &rect) || rect.right <= rect.left || rect.bottom <= rect.top)
@@ -188,7 +193,7 @@ std::vector<TrackedWindow> WindowTracker::scan(const RECT &monitor_rect)
 	EnumWindows(collect_windows, reinterpret_cast<LPARAM>(&hwnds));
 
 	for (HWND hwnd : hwnds) {
-		if (!window_is_candidate(hwnd))
+		if (!window_is_candidate(hwnd, allow_tool_windows_))
 			continue;
 
 		DWORD pid = 0;
@@ -293,7 +298,7 @@ bool find_monitor_by_id(const std::wstring &id, MonitorInfo &out)
 	return true;
 }
 
-std::vector<std::wstring> enumerate_window_executables()
+std::vector<std::wstring> enumerate_window_executables(bool allow_tool_windows)
 {
 	std::vector<HWND> hwnds;
 	hwnds.reserve(128);
@@ -301,7 +306,7 @@ std::vector<std::wstring> enumerate_window_executables()
 
 	std::vector<std::wstring> names;
 	for (HWND hwnd : hwnds) {
-		if (!window_is_candidate(hwnd) || window_cloaked(hwnd))
+		if (!window_is_candidate(hwnd, allow_tool_windows) || window_cloaked(hwnd))
 			continue;
 
 		DWORD pid = 0;

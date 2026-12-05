@@ -73,6 +73,7 @@ struct SourceSettings {
 	std::wstring monitor_id;
 	std::vector<FilterRule> rules;
 	bool match_full_path = false;
+	bool allow_tool_windows = false;
 	bool cursor = true;
 	bool pause_when_hidden = true;
 	/* Scaled-layout mode: report a smaller (canvas-sized) source and remap each
@@ -121,6 +122,7 @@ void pcc_update(void *data, obs_data_t *settings)
 	SourceSettings parsed;
 	parsed.monitor_id = utf8_to_wide(obs_data_get_string(settings, "monitor"));
 	parsed.match_full_path = obs_data_get_bool(settings, "match_full_path");
+	parsed.allow_tool_windows = obs_data_get_bool(settings, "allow_tool_windows");
 	parsed.cursor = obs_data_get_bool(settings, "cursor");
 	parsed.pause_when_hidden = obs_data_get_bool(settings, "pause_when_hidden");
 	parsed.scaled_layout = obs_data_get_bool(settings, "scaled_layout");
@@ -160,8 +162,14 @@ void pcc_update(void *data, obs_data_t *settings)
 	}
 
 	std::lock_guard<std::mutex> lock(s->settings_mutex);
+	const bool tool_windows_changed =
+		s->settings.allow_tool_windows != parsed.allow_tool_windows;
 	s->settings = std::move(parsed);
 	s->settings_changed = true;
+
+	if (tool_windows_changed)
+		obs_log(LOG_INFO, "include tool windows: %s",
+			s->settings.allow_tool_windows ? "on" : "off");
 }
 
 void pcc_tick(void *data, float seconds)
@@ -179,6 +187,7 @@ void pcc_tick(void *data, float seconds)
 
 	if (changed) {
 		s->tracker.set_filter(settings.rules, settings.match_full_path);
+		s->tracker.set_allow_tool_windows(settings.allow_tool_windows);
 		for (auto &entry : s->captures)
 			entry.second->set_cursor_enabled(settings.cursor);
 	}
@@ -295,6 +304,7 @@ void pcc_tick(void *data, float seconds)
 
 		auto capture = std::make_unique<WgcWindowCapture>(window.hwnd, settings.cursor);
 		if (capture->valid()) {
+			obs_log(LOG_INFO, "capture started for window %p", window.hwnd);
 			s->captures.emplace(window.hwnd, std::move(capture));
 		} else {
 			obs_log(LOG_INFO, "Could not start WGC capture for window %p (elevated process?)", window.hwnd);
@@ -466,6 +476,7 @@ void pcc_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_bool(settings, "cursor", true);
 	obs_data_set_default_bool(settings, "match_full_path", false);
+	obs_data_set_default_bool(settings, "allow_tool_windows", false);
 	obs_data_set_default_bool(settings, "pause_when_hidden", true);
 	obs_data_set_default_string(settings, "monitor", "");
 	obs_data_set_default_bool(settings, "scaled_layout", false);
@@ -506,6 +517,25 @@ bool add_process_modified(obs_properties_t *, obs_property_t *, obs_data_t *sett
 	return true;
 }
 
+/* Re-populate the "add running application" list when the tool-window switch
+ * flips, so processes that only own a tool window (e.g. an in-game web view
+ * hosted by a helper process) become selectable without reopening properties. */
+bool allow_tool_windows_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	obs_property_t *add_process = obs_properties_get(props, "add_process");
+	if (add_process) {
+		obs_property_list_clear(add_process);
+		obs_property_list_add_string(add_process, obs_module_text("AddProcess.None"), "");
+
+		const bool allow_tool = obs_data_get_bool(settings, "allow_tool_windows");
+		for (const std::wstring &exe : enumerate_window_executables(allow_tool)) {
+			const std::string name = wide_to_utf8(exe);
+			obs_property_list_add_string(add_process, name.c_str(), name.c_str());
+		}
+	}
+	return true;
+}
+
 /* Show the scaled-layout sub-options only while the mode is enabled. */
 bool scaled_layout_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
@@ -536,11 +566,24 @@ obs_properties_t *pcc_get_properties(void *data)
 	obs_property_t *add_process = obs_properties_add_list(props, "add_process", obs_module_text("AddProcess"),
 							      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(add_process, obs_module_text("AddProcess.None"), "");
-	for (const std::wstring &exe : enumerate_window_executables()) {
+
+	bool allow_tool_windows = false;
+	if (data) {
+		auto *s = static_cast<CompositeSource *>(data);
+		obs_data_t *settings = obs_source_get_settings(s->source);
+		allow_tool_windows = obs_data_get_bool(settings, "allow_tool_windows");
+		obs_data_release(settings);
+	}
+	for (const std::wstring &exe : enumerate_window_executables(allow_tool_windows)) {
 		const std::string name = wide_to_utf8(exe);
 		obs_property_list_add_string(add_process, name.c_str(), name.c_str());
 	}
 	obs_property_set_modified_callback(add_process, add_process_modified);
+
+	obs_property_t *tool_windows =
+		obs_properties_add_bool(props, "allow_tool_windows", obs_module_text("AllowToolWindows"));
+	obs_property_set_long_description(tool_windows, obs_module_text("AllowToolWindows.Tooltip"));
+	obs_property_set_modified_callback(tool_windows, allow_tool_windows_modified);
 
 	obs_properties_add_bool(props, "match_full_path", obs_module_text("MatchFullPath"));
 	obs_properties_add_bool(props, "cursor", obs_module_text("CaptureCursor"));
@@ -579,7 +622,7 @@ obs_properties_t *pcc_get_properties(void *data)
 void register_composite_source()
 {
 	obs_source_info info = {};
-	info.id = "selective_fullscreen";
+	info.id = "selective_fullscreen_plus";
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_SRGB;
 	info.get_name = pcc_get_name;

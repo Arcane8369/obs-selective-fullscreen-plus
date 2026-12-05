@@ -51,6 +51,11 @@ class WindowTracker {
 public:
 	void set_filter(std::vector<FilterRule> rules, bool match_full_path);
 
+	/* Also consider top-level windows carrying WS_EX_TOOLWINDOW, which OBS's
+	 * own window capture skips. Off by default so behaviour matches upstream. */
+	void set_allow_tool_windows(bool allow) { allow_tool_windows_ = allow; }
+	bool allow_tool_windows() const { return allow_tool_windows_; }
+
 	/* Matching top-level windows in bottom-to-top z-order. Windows that are
 	 * minimized/cloaked or off-monitor are included (so captures survive)
 	 * but flagged as not drawable. Windows whose exe matches but whose title
@@ -70,6 +75,7 @@ private:
 
 	std::vector<FilterRule> rules_;
 	bool match_full_path_ = false;
+	bool allow_tool_windows_ = false;
 	std::unordered_map<DWORD, PidCacheEntry> pid_cache_;
 };
 
@@ -80,5 +86,6 @@ std::vector<MonitorInfo> enumerate_monitors();
 bool find_monitor_by_id(const std::wstring &id, MonitorInfo &out);
 
 /* Lower-case executable base names of processes that currently own visible
- * top-level windows; feeds the "add running application" combo box. */
-std::vector<std::wstring> enumerate_window_executables();
+ * top-level windows; feeds the "add running application" combo box.
+ * Pass allow_tool_windows to also see processes that only own tool windows. */
+std::vector<std::wstring> enumerate_window_executables(bool allow_tool_windows = false);
