@@ -26,7 +26,7 @@
 | 构建目标 | OBS 31.1.1 | **OBS 33.0.1**（所用 API 自 30 起稳定） |
 | 构建方式 | obs-plugintemplate bootstrap（会下载依赖） | **out-of-tree**，直接链接你已安装的 OBS |
 | 会话画面诊断 | — | 日志输出**首帧尺寸与非黑像素比例** |
-| 音频采集 | — | **计划中，尚未实现** |
+| 音频采集 | — | **按应用采集**，可逐项开关 |
 
 因为源 id 不同，两个插件可以同时安装，在 OBS 里是两个独立的源。对上游老用户而言没有任何行为被改变。
 
@@ -94,11 +94,11 @@
 - 同时采集的窗口上限为 32 个。
 - **工具窗口可能带来意外**:打开该选项并选中整个游戏进程时，游戏自己的其他工具窗口也会进入候选。
   若出现不该有的窗口，用 `exe|标题` 收窄。
-- **音频尚未实现**。当前是纯视频源，见 [项目状态](#项目状态)。
+- **音频按进程采集**：同一进程的多个窗口无法分开，`exe|标题` 的标题过滤对音频无效。
 
 ## 安装
 
-从 [Releases](https://github.com/Arcane8369/obs-selective-fullscreen/releases) 下载压缩包——当前发布的是
+从 [Releases](https://github.com/Arcane8369/obs-selective-fullscreen-plus/releases) 下载压缩包——当前发布的是
 **不稳定版（pre-release）**——解压到 OBS 的插件搜索路径，然后重启 OBS：
 
 ```
@@ -117,7 +117,7 @@ C:\ProgramData\obs-studio\plugins\
 在 **帮助 → 日志文件 → 查看当前日志** 中确认加载成功：
 
 ```
-[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.3.0)
+[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.4.0)
 ```
 
 卸载就是删掉那一个目录——没有注册表项、没有服务、没有驱动。
@@ -138,6 +138,11 @@ C:\ProgramData\obs-studio\plugins\
 | **布局适配画布（保持窗口像素大小）** | 关 | 让源按画布尺寸上报，并按比例重映射窗口位置，同时保持原始像素大小。开启后显示下面三项。 |
 | **缩小超出画布的窗口** | 开 | 上述模式下：超大窗口按比例缩小而非裁掉。 |
 | **目标宽度 / 高度** | 0（自动） | 上述模式下：映射所用的画布尺寸，`0` = OBS 基础分辨率。 |
+| **采集音频** | **关** | （*新增*）采集选中应用的声音。Windows 只提供进程回环，粒度是**应用**而非窗口：同一进程的所有窗口共用一条音频流。 |
+| **音频来源** | 全部选中应用 | （*新增*）`全部选中应用` / `仅下列应用` / `除下列应用外的全部选中应用`，三种范围配合下面的列表表达「哪些应用出声」。 |
+| **音频应用** | *空* | （*新增*）每行一个应用，语法同上。**`\|标题` 在这里会被忽略**——音频按进程采集，滤不掉单个窗口。 |
+| **添加正在运行的应用** | — | （*新增*）列出当前拥有可见窗口的进程，选中即追加到上面的音频列表。 |
+| **从上面的列表复制应用** | — | （*新增*）一键把应用列表填进音频列表，再删掉不想出声的行。 |
 
 ### 示例：游戏 + 它的网页界面
 
@@ -170,7 +175,7 @@ git clone --depth 1 --branch 33.0.1 https://github.com/obsproject/obs-studio.git
 ### 构建步骤
 
 ```powershell
-git clone https://github.com/Arcane8369/obs-selective-fullscreen.git
+git clone https://github.com/Arcane8369/obs-selective-fullscreen-plus.git
 cd obs-selective-fullscreen
 
 cmake --preset release                # 从 obs.dll 生成 obs.lib
@@ -190,7 +195,7 @@ cmake --preset release -DOBS_INSTALL_DIR="D:/.../OBS Studio" -DOBS_SOURCE_DIR="D
 打包发布用：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.3.0-unstable.1
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.4.0-unstable.1
 ```
 
 产物在 `release/`，解压即得到上面那套 `bin\64bit` + `data\locale` 结构。
@@ -231,24 +236,25 @@ cmake --build build/release --config Release --target window-probe
 
 | 项 | 状态 |
 |---|---|
-| **首个版本 `0.3.0-unstable.1`** | ✅ 已作为 pre-release 发布 |
+| **`0.3.0-unstable.1`** | ✅ 首个版本（pre-release）：工具窗口支持 |
+| **`0.4.0-unstable.1`** | ✅ 按应用采集音频 |
 | 工具窗口支持 | ✅ 已实现，并对真实游戏界面窗口验证通过 |
 | OBS 33.0.1 构建 | ✅ 已实现（out-of-tree，静态 CRT） |
 | 会话首帧诊断 | ✅ 已实现 |
 | 中文本地化 | ✅ 已补充 |
-| **音频采集（进程回环，覆盖所有选中应用）** | ⬜ **未实现** |
+| 音频采集（进程回环，按应用开关） | ✅ 已实现，自测抓到真实波形 |
 | 长时间稳定性（数小时、句柄/内存增长） | ⬜ 未测 |
 
-音频的设计写在 [`docs/plan-toolwindow-audio.md`](docs/plan-toolwindow-audio.md)：每个选中进程一个
-`IAudioClient`，由单线程排空到各会话的环形缓冲，按 10ms 节拍求和后作为一路输出推给 OBS——
-因为一个跨多个进程的源，不能让多个线程各自往里写。
+音频实现见 [`docs/plan-toolwindow-audio.md`](docs/plan-toolwindow-audio.md) 第十三节：每个选中的**应用**
+一个进程回环会话（`INCLUDE_TARGET_PROCESS_TREE`），由单线程排空到各会话的环形缓冲，按 10 ms 节拍
+求和后作为一路输出推给 OBS——一个跨多个进程的源，不能让多个线程各自往里写。
 
 ## 致谢与来源
 
 本项目是 **[bogenpirat/obs-selective-fullscreen](https://github.com/bogenpirat/obs-selective-fullscreen)**
 的改版，原作者为 **Julian**。合成架构、窗口跟踪器与 WGC 采集封装均源自该项目，相关文件保留原始版权头。
 
-本改版新增的部分（工具窗口支持、构建系统、诊断、本地化、进行中的音频）由 **Arcane** 完成，以相同协议发布。
+本改版新增的部分（工具窗口支持、构建系统、诊断、本地化、音频采集）由 **Arcane** 完成，以相同协议发布。
 
 ## 许可证
 

@@ -398,3 +398,283 @@ obs-selective-fullscreen-plus.dll   277,504 B
 | 放行工具窗口后选中游戏主进程可能带出多余窗口 | 画面出现不该有的层 | 默认关；用 `exe|标题` 收窄；文档说明 |
 | 32 会话上限（`MAX_CAPTURES`） | 选 `chrome.exe` 这类多窗口应用时容易顶满 | 本次不改，观察是否需要提高 |
 | 静态 CRT 与上游构建方式不同 | 与上游 CI 产物不可直接对比 | 只影响构建，不影响行为 |
+
+---
+
+## 十三、P3 音频实现设计：按应用可控（2026-12-06）
+
+> 修正第九节「音频范围 = 所有被选中应用，混成一路」的结论。用户需要**逐应用开关**，
+> 因为同一场直播里游戏要出声、浏览器放的音乐不要出声。
+
+### 13.1 先划清粒度：Windows 只给到「进程」
+
+这一点决定了 UI 用什么词、能做到什么程度，必须先说清：
+
+| 想要 | 能不能 | 说明 |
+|---|---|---|
+| 采某个**进程**的声音 | ✅ | WASAPI 进程回环（`VAD\Process_Loopback`），Win10 2004+ |
+| 采某进程**及其子进程** | ✅ | `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`，默认就用这个 |
+| 采某个**窗口**的声音 | ❌ | 系统没有这条路。同一进程的两个窗口声音无法分离 |
+| 只采浏览器某个 tab | ❌ | tab 是独立进程，但它们同属一个进程树，会一起被采 |
+
+所以属性面板与文档一律写「应用（application）」，不写「窗口」。
+选了 `chrome.exe` 就是「所有 Chrome 进程的声音」，哪怕三个窗口开着不同视频。
+
+### 13.2 属性模型
+
+```
+显示器
+应用程序（可编辑列表）
+添加正在运行的应用
+包含工具窗口
+采集光标
+源隐藏时暂停采集
+布局适配画布（缩放）
+  ├ 超大窗口缩小
+  └ 目标宽度 / 高度
+────────────────────────────────
+采集音频                    bool，默认关          ← 新
+音频范围                    enum                 ← 新
+  ├ 全部选中应用（默认）
+  ├ 仅下列应用
+  └ 除下列应用
+音频应用列表                editable_list        ← 新，仅后两项显示
+添加正在运行的应用          list                 ← 新，与上面的下拉同源，选中即追加
+  [把上面应用列表中的程序加进来]   button         ← 新，一键填充
+```
+
+**为什么不是每行一个复选框。** libobs 的属性系统只有
+`add_bool` / `add_list` / `add_editable_list` / `add_text` / `add_button` 这几种固定控件，
+`editable_list` 就是一组纯文本框，**没有行内控件的入口**；而且 `get_properties` 只在打开
+属性对话框时生成一次，用户点「+」加一行时也没法重建控件挂上去。想在每行后面挂勾选框，
+只能去做 Qt 前端插件，不在本插件的范围内。
+
+「范围 + 列表」这个组合实现了同样的自由度，且两种常见意图都只需改一行：
+
+| 意图 | 操作 |
+|---|---|
+| 全都采（默认） | 打开「采集音频」即可，不用碰列表 |
+| 只采游戏 | 范围 = 仅下列，列表写 `Endfield.exe` |
+| 除了浏览器都采 | 范围 = 除下列，列表写 `chrome.exe` |
+
+备选的「行内语法」（`!chrome.exe` 表示这一条不采音频）代码更少、改一行就行，
+但**看不见**——用户得先去读文档才知道有这个语法，跟「勾选」的心理模型差得远。
+列为 v2 备选，本版不做。
+
+### 13.3 规则解析
+
+- 音频侧复用 `parse_rules()` 的解析结果（`FilterRule{exe, title, full_path}`）。
+- **`|标题` 部分在音频侧被忽略**：进程粒度下，`chrome.exe|直播` 与 `chrome.exe` 采到的声音
+  完全一样。解析时剥掉 title 并在日志里说一次，避免用户以为自己过滤成功了。
+- `匹配完整可执行文件路径` 对音频同样生效。
+
+### 13.4 PID 从哪来：不用 tracker 的窗口 PID
+
+上游 tracker 已经能给出「匹配窗口所属的 PID」，看起来直接拿来做音频最省事，
+但它是错的：
+
+- 窗口最小化 → `drawable=false`，但 PID 还在；窗口关掉 → PID 从集合里消失。音频跟着窗口抖动。
+- 换场景、切分辨率、游戏重开窗口时，PID 集合会瞬变，混音器被反复拆建，听感上是断音。
+- 用户加了 `Endfield.exe` 却还没开窗口时，应该开播就有声音，而不是等窗口出现。
+
+**改为按可执行文件解析进程**：
+
+```
+Toolhelp32 快照枚举所有进程
+    → 取 image path（QueryFullProcessImageNameW，失败则跳过：受保护进程）
+    → 按规则匹配（名字或全路径，大小写不敏感）
+    → 得到命中 PID 集合
+    → 归约成「根 PID」：父链上已有命中 PID 的，跳过（INCLUDE_TREE 已覆盖）
+```
+
+归约很关键：`chrome.exe` 的主进程 + 十几个 renderer 都会同名命中，
+不归约就会对同一个进程树开十几个会话，声音被重复叠加十几遍。
+
+**刷新节拍**：每 2 秒快照一次；属性变更立即快照。进程退出（会话读到
+`AUDCLNT_E_DEVICE_INVALIDATED` 或 PID 已死）立刻拆会话，不等下一轮。
+
+### 13.5 会话与混音
+
+沿用第五节 8 条决策，补充按应用后的细节：
+
+| # | 决策 | 理由 |
+|---|---|---|
+| 1 | 每根 PID 一个 `IAudioClient`，`INCLUDE_TARGET_PROCESS_TREE` | 与原生「窗口采集」语义对齐，也会带上游戏的子进程 |
+| 2 | 会话上限 **8**（根 PID 数），超出按列表顺序截断并警告 | 一个合成器通常 1~3 个应用；8 够用且混音成本可控 |
+| 3 | **一个源一条音频线程**，`WaitForSingleObject(stop, 10ms)` 驱动 | 不搞每会话线程；10ms 定时器同时充当混音节拍，省掉复杂的事件集合管理 |
+| 4 | 每次醒来 drain 所有会话的 `IAudioCaptureClient` → 各自环形缓冲 | 拉取与混音解耦，某路卡顿不会阻塞其它路 |
+| 5 | 每会话环形缓冲 500ms，溢出丢最旧 | 吸收进程启动抖动与短时停顿 |
+| 6 | 混音节拍 480 帧（48kHz 下 10ms） | 延迟低；不要挂在 `video_tick`（60fps=750 帧/次，太粗） |
+| 7 | 某路取帧不足 → 补零；仍照常输出 | 保持时钟连续，否则 OBS 侧会插静音导致错位 |
+| 8 | 求和**不归一化**，超出 ±1.0 交给输出级 | 与 OBS 混音器口径一致，归一化会让多路时音量反而变小 |
+| 9 | 输出格式取 `obs_get_audio_info()`，以它作为 `Initialize()` 的目标格式 | 共享模式下 WASAPI 引擎负责重采样，不需要自己写 resampler（AWC 已验证） |
+| 10 | 时间戳用 `os_gettime_ns()`，不用 WASAPI 的 QPC | 多会话 QPC 基准不同，混后时间戳会跳 |
+| 11 | 激活失败（受保护进程 / 无设备）标记 failed，**30s 后重试** | 避免每 2 秒一次的无用激活刷日志 |
+
+### 13.6 生命周期
+
+| 事件 | 处理 |
+|---|---|
+| 打开「采集音频」/ 改规则 / 改范围 | 立即快照 PID → 增删会话 |
+| 应用新启动 | 2s 内下一轮快照发现 → 建会话 |
+| 进程退出 | 读到无效化或 PID 消失 → 拆会话，等它再次出现 |
+| 窗口关闭 / 最小化，进程还在 | 会话**不动**（这正是不用窗口 PID 的原因） |
+| 源隐藏 + `源隐藏时暂停采集` | 停音频线程，与视频行为一致 |
+| 源销毁 | 停线程 → 关所有 client → 释放缓冲 |
+| 关闭「采集音频」 | 同上，但保留设置值 |
+
+### 13.7 诊断日志
+
+按应用之后，「没声音」的排查路径会变长，因此每层都要能看见：
+
+```
+[selective-fullscreen-plus] audio: enabled, mode=all, 3 app(s)
+[selective-fullscreen-plus] audio: rules -> endfield.exe, chrome.exe, potplayer.exe
+[selective-fullscreen-plus] audio session: pid=22228 endfield.exe (tree)
+[selective-fullscreen-plus] audio session: pid=9104 chrome.exe (root of 14)
+[selective-fullscreen-plus] audio: session pid=22228 first signal, peak=0.031
+[selective-fullscreen-plus] audio: skipping endfield.exe|终末地 -> title filter ignored for audio
+```
+
+峰值是有用的：AWC 实测里 `PlatformProcess.exe` 的 Web UI 进程**根本不发声**，
+峰值恒 0 与「插件坏了」在日志里长得一模一样，只有峰值能区分。
+
+### 13.8 改动清单
+
+| 文件 | 改动 | 规模 |
+|---|---|---|
+| `src/audio-mixer.h` / `.cpp`（新增） | 进程快照 + 多会话 + 混音线程 | **主体，~700 行** |
+| `src/process-audio.h` / `.cpp`（新增） | 单会话进程回环封装（从 `awc-audio.cpp` 移植） | 中，~450 行 |
+| `src/composite-source.cpp` | 3 个新设置项 + 按钮回调 + `OBS_SOURCE_AUDIO` + 启停接线 | 中 |
+| `src/window-tracker.*` | 只用 `parse_rules`，理论上零改动 | 无 |
+| `data/locale/{en-US,zh-CN}.ini` | 新增 8~10 条 | 小 |
+| `CMakeLists.txt` | 加源文件；链 `mmdevapi avrt ole32` | 小 |
+| `tests/audio-mixer-test.cpp`（新增） | 混音数学自测：两路正弦相加、欠载补零、溢出丢最旧 | 中 |
+
+### 13.9 验证矩阵（接第五节 V1~V10）
+
+| # | 场景 | 判据 |
+|---|---|---|
+| V5 | 开音频，选 `Endfield.exe` | 游戏声进直播，峰值 > 0 |
+| V6 | 选 `PlatformProcess.exe` | 会话建立、峰值恒 0（该进程不发声，属预期） |
+| V7 | 双应用同时出声 | 混音后两路都能听见，无爆音/断续 |
+| V11 | 范围=除下列，列表写 `chrome.exe` | Chrome 静音，其它应用正常 |
+| V12 | 范围=仅下列，列表写 `Endfield.exe` | 只有游戏有声音 |
+| V13 | 游戏关窗口再开 | 音频不断（进程还在）；进程重启后 2s 内恢复 |
+| V14 | 开 `chrome.exe`（多进程） | 只建 1 个根会话，声音不重复叠加 |
+| V15 | 隐藏源（开 pause_when_hidden） | 视频与音频同时停，恢复后自动重建 |
+| V16 | 连续 10 分钟 | 句柄/内存/会话数无单调增长 |
+
+### 13.10 实施结果（2026-12-06）
+
+代码已按本节完成，构建通过，两个独立自测均 PASS。
+
+**新增文件**
+
+| 文件 | 内容 |
+|---|---|
+| `src/audio-targets.h/.cpp` | 纯 Win32：Toolhelp 快照 → image path → 规则匹配 → 根 PID 归约，不依赖 OBS |
+| `src/process-audio.h/.cpp` | WASAPI 进程回环，**拉取式**会话 + 非阻塞状态机（Idle/Activating/Running/Failed）+ 500 ms 环形缓冲 |
+| `src/audio-mixer.h/.cpp` | 一条混音线程：2 s 快照、10 ms 节拍、逐样本求和、`obs_source_output_audio` |
+| `tests/audio-targets-test.cpp` | 解析层自测（不依赖 OBS / WASAPI） |
+| `tests/audio-loopback-test.cpp` | 进程回环自测（写一个轻 WAV 交给系统播放器，按 PID 回采） |
+
+**关键实现选择**
+
+| # | 选择 | 说明 |
+|---|---|---|
+| 1 | 会话**没有自己的线程** | 激活是异步的，但用完成事件 + 状态机轮询代替阻塞等待，混音线程永远不会卡在 `ActivateAudioInterfaceAsync` 上 |
+| 2 | 混音线程 10 ms 一块、固定 480 帧（48 kHz） | 睡过头超过 5 块就重新对齐，不补发积压 |
+| 3 | 会话失败 30 s 才重试，日志只刷前 3 次 | 受保护进程 / 无设备的情况不会变成日志洪水 |
+| 4 | 输出 `AUDIO_FORMAT_FLOAT`（交错） | 直接复用 WASAPI 的布局，省掉一次去交错；AWC 已验证这条路 |
+| 5 | `OBS_SOURCE_AUDIO` 加在 `output_flags` 上 | 不加这个标志时 libobs 根本不会把音频送进混音器（`obs-source.c:382`） |
+
+**自测 1：解析层**
+
+```
+self: audio-targets-test.exe (pid 41308)
+=== 1. 同名父子进程 ===
+  raw=2 roots=1
+  raw hits == 2 (self + child)                   ok
+  roots == 1 after parent-chain reduction        ok
+  root is this process                           ok
+=== 2. exclude 生效 ===   exclude removes every hit   ok
+=== 3. include 为空 ===   empty include captures nothing   ok
+=== 4. 名字不存在 ===     unknown exe matches nothing      ok
+=== 5. 大小写不敏感 ===   upper-case exe name still matches ok
+RESULT: PASS
+```
+
+「自己派生自己」造出了确定的同名父子进程：未归约时 2 个命中，归约后只剩父进程——
+这正是 `chrome.exe` 那类多进程应用不会被重复叠加的原因。
+
+**自测 2：进程回环**
+
+```
+info: audio: session pid=1488 is up (48000 Hz, 2 ch, tree mode)
+pid=1488 start=yes
+state=running running=yes frames_read=115680 wasapi_frames=115680 peak=0.0081
+RESULT: PASS
+```
+
+约 2 秒读到 115,680 帧、峰值非零，说明激活、`GetBuffer`、环形缓冲整条链路都在工作。
+（测试音是振幅 0.05 的 440 Hz 正弦，采到 0.0081 是因为经过了系统音量衰减。）
+
+**尚未验证**：多会话混音的听感、按应用开关的实际效果、与游戏的组合——
+这些需要在 OBS 里用真实游戏确认（V5~V7、V11~V16）。
+
+---
+
+## 十四、v0.5 候选：行级开关、类名/标题细分、每应用子属性
+
+用户提出的三个方向，按可行性排一下。
+
+### 14.1 「取消勾选」这件事受限于 libobs 的属性系统
+
+必须先说清能做什么、不能做什么：
+
+| 想要的 | 可行性 | 原因 |
+|---|---|---|
+| 每行一个复选框（就地勾选/取消） | ❌ | `editable_list` 只有纯文本框，没有行内控件入口 |
+| 双击某行打开「该应用的属性」子对话框 | ❌ | 源插件只能返回 `obs_properties_t`，没法弹自己的对话框；要做得链接 Qt 写前端插件，等于放弃「单 dll 免依赖」 |
+| 一个「禁用的应用」列表（勾选变填写） | ✅ | 与本版音频的 exclude 完全同构，已有现成实现 |
+| 按当前列表**动态生成**一组复选框 | ⚠️ | 可以在 `get_properties` 时按列表内容逐个 `add_bool`，但只在**打开属性页那一刻**生成一次；用户点「+」新增一行后，要关掉重开属性页才会出现对应的勾选框 |
+
+所以有两个可选方向：
+
+- **A（推荐）禁用列表**：`应用列表` 保持不变，另加一个「暂停采集的应用」可编辑列表，语义 = 既不出画面也不出声音；
+  加一个跟音频区一样的「添加正在运行的应用」下拉。实现代价最小，且与音频的 `除下列` 共用过滤逻辑。
+- **B（更接近原意）动态复选框**：属性页里在列表下方生成 `☑ endfield.exe` / `☑ chrome.exe` 若干行，
+  取消勾选即暂停。代价是要用「列表内容」做属性名（`enabled:<hash>`），改名或删行会留下孤儿键；
+  且新增行必须重开属性页才可见。体验上比 A 好，但坑也更多。
+
+### 14.2 类名 + 标题细分
+
+现有语法只有 `exe|标题`。建议扩展成三段式：
+
+```
+endfield.exe                       # 该应用所有窗口
+endfield.exe|终末地                 # 标题包含「终末地」
+endfield.exe|Qt5158QWindowToolSaveBits|UIPlatform   # 类名 + 标题同时限定
+```
+
+解析规则：按 `|` 切成 1~3 段，第 2 段若与本进程任一窗口的类名匹配则视为类名，否则视为标题——
+这种「猜」会让用户困惑，**不如固定顺序**：`exe|类名|标题`，留空段表示不限制，例如
+`endfield.exe||UIPlatform`。
+
+配套要一个「从当前窗口抓取」的辅助：读 `GetClassNameW` + `GetWindowTextW` 把三段填进列表。
+`tests/window-probe.cpp` 里已经有这套取值的代码，可以直接搬。
+
+### 14.3 每应用的音频设置
+
+如果 14.1 选 B，每行复选框天然可以同时管画面与音频；如果选 A，音频已经有独立的
+「范围 + 列表」，够用，不必再叠加一层。
+
+### 14.4 建议的实施顺序
+
+1. 14.2 的三段式解析（纯逻辑改动，`window-tracker.cpp` 的 `matches()` 加一段，风险低）
+2. 14.1 的 A 方案（禁用列表），与音频 exclude 复用
+3. 视体验反馈再决定要不要做 B
+
+理由：先把「匹配粒度」做对，再谈「临时开关」的交互形式——前者是功能，后者是偏好。
+

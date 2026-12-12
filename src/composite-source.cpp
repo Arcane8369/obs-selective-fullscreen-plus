@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 #include <util/platform.h>
 
+#include "audio-mixer.h"
 #include "wgc-capture.h"
 #include "window-tracker.h"
 
@@ -76,6 +77,12 @@ struct SourceSettings {
 	bool allow_tool_windows = false;
 	bool cursor = true;
 	bool pause_when_hidden = true;
+	/* Audio: capture the sound of the selected applications. Windows only
+	 * exposes per-process loopback, so the unit here is an application, not
+	 * a window. */
+	bool capture_audio = false;
+	int audio_mode = 0;                      /* 0 = all, 1 = only listed, 2 = all but listed */
+	std::vector<std::wstring> audio_apps;    /* exe names / full paths, title filters stripped */
 	/* Scaled-layout mode: report a smaller (canvas-sized) source and remap each
 	 * window's desktop position proportionally while keeping its pixel size. */
 	bool scaled_layout = false;
@@ -113,7 +120,38 @@ struct CompositeSource {
 	std::map<HWND, uint64_t> failed_windows;     /* hwnd -> earliest retry (ms) */
 	std::map<HWND, uint64_t> title_last_matched; /* hwnd -> last title match (ms) */
 	std::vector<TrackedWindow> draw_list;        /* bottom-to-top */
+
+	std::unique_ptr<AudioMixer> audio;
+	bool audio_apps_warned = false;
 };
+
+/* 把「应用列表 + 音频范围」折算成混音器的筛选条件。
+ *
+ *   全部选中应用   → include = 画面的应用集合
+ *   仅下列应用     → include = 音频列表
+ *   除下列应用     → include = 画面的应用集合, exclude = 音频列表
+ *
+ * 注意音频的单位是**可执行文件**：同一进程的所有窗口共用一条音频流，
+ * 所以这里只取 FilterRule 的 exe 部分，标题过滤在音频侧无效。 */
+AudioFilter build_audio_filter(const SourceSettings &settings)
+{
+	AudioFilter filter;
+	filter.match_full_path = settings.match_full_path;
+
+	std::vector<std::wstring> video_apps;
+	video_apps.reserve(settings.rules.size());
+	for (const FilterRule &rule : settings.rules)
+		video_apps.push_back(rule.exe);
+
+	if (settings.audio_mode == 1) {
+		filter.include = settings.audio_apps;
+	} else {
+		filter.include = video_apps;
+		if (settings.audio_mode == 2)
+			filter.exclude = settings.audio_apps;
+	}
+	return filter;
+}
 
 void pcc_update(void *data, obs_data_t *settings)
 {
@@ -161,6 +199,38 @@ void pcc_update(void *data, obs_data_t *settings)
 		obs_data_array_release(list);
 	}
 
+	/* ---- 音频 ---- */
+	parsed.capture_audio = obs_data_get_bool(settings, "capture_audio");
+	parsed.audio_mode = std::clamp((int)obs_data_get_int(settings, "audio_mode"), 0, 2);
+
+	obs_data_array_t *audio_list = obs_data_get_array(settings, "audio_list");
+	if (audio_list) {
+		const size_t count = obs_data_array_count(audio_list);
+		for (size_t i = 0; i < count; i++) {
+			obs_data_t *item = obs_data_array_item(audio_list, i);
+			std::wstring value = utf8_to_wide(obs_data_get_string(item, "value"));
+			obs_data_release(item);
+
+			/* 音频粒度是进程，`|标题` 过滤在这里没有意义：同一个进程的
+			 * 所有窗口共用一条音频流。剥掉并在日志里说一次。 */
+			const size_t separator = value.find(L'|');
+			if (separator != std::wstring::npos) {
+				value.resize(separator);
+				if (!s->audio_apps_warned) {
+					s->audio_apps_warned = true;
+					obs_log(LOG_INFO,
+						"audio: title filters are ignored (audio is per process)");
+				}
+			}
+
+			const size_t begin = value.find_first_not_of(L" \t");
+			const size_t end = value.find_last_not_of(L" \t");
+			if (begin != std::wstring::npos)
+				parsed.audio_apps.push_back(value.substr(begin, end - begin + 1));
+		}
+		obs_data_array_release(audio_list);
+	}
+
 	std::lock_guard<std::mutex> lock(s->settings_mutex);
 	const bool tool_windows_changed =
 		s->settings.allow_tool_windows != parsed.allow_tool_windows;
@@ -190,6 +260,11 @@ void pcc_tick(void *data, float seconds)
 		s->tracker.set_allow_tool_windows(settings.allow_tool_windows);
 		for (auto &entry : s->captures)
 			entry.second->set_cursor_enabled(settings.cursor);
+
+		if (s->audio) {
+			s->audio->set_filter(build_audio_filter(settings));
+			s->audio->set_enabled(settings.capture_audio);
+		}
 	}
 
 	s->monitor_check_elapsed += seconds;
@@ -235,6 +310,11 @@ void pcc_tick(void *data, float seconds)
 	}
 
 	const bool paused = settings.pause_when_hidden && !s->showing;
+	/* 视频停下时音频也停：源都不在任何场景里了，没有理由继续占着设备。
+	 * 注意这里与画面清空解耦——pause_when_hidden 关掉时视频照旧。 */
+	if (s->audio)
+		s->audio->set_paused(paused);
+
 	if (!s->monitor_valid || settings.rules.empty() || paused) {
 		s->draw_list.clear();
 		s->captures.clear(); /* closes the WGC sessions */
@@ -441,13 +521,21 @@ void *pcc_create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *s = new CompositeSource;
 	s->source = source;
+	/* 先建混音器再读设置：混音线程初始是禁用状态，等 tick 把设置灌进去 */
+	s->audio = std::make_unique<AudioMixer>(source);
 	pcc_update(s, settings);
 	return s;
 }
 
 void pcc_destroy(void *data)
 {
-	delete static_cast<CompositeSource *>(data);
+	auto *s = static_cast<CompositeSource *>(data);
+	/* 先停音频线程再释放，确保没有线程还在写这个源 */
+	if (s->audio) {
+		s->audio->shutdown();
+		s->audio.reset();
+	}
+	delete s;
 }
 
 /* show/hide may fire from the UI thread; captures are only touched in tick,
@@ -483,15 +571,35 @@ void pcc_get_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "shrink_oversized", true);
 	obs_data_set_default_int(settings, "target_width", 0);
 	obs_data_set_default_int(settings, "target_height", 0);
+	obs_data_set_default_bool(settings, "capture_audio", false);
+	obs_data_set_default_int(settings, "audio_mode", 0);
 }
 
-bool add_process_modified(obs_properties_t *, obs_property_t *, obs_data_t *settings)
+/* Fill an "add running application" dropdown with every process that owns a
+ * visible top-level window. Shared by the video list and the audio list. */
+void populate_running_apps(obs_property_t *property, bool allow_tool_windows)
 {
-	const char *value = obs_data_get_string(settings, "add_process");
+	if (!property)
+		return;
+
+	obs_property_list_clear(property);
+	obs_property_list_add_string(property, obs_module_text("AddProcess.None"), "");
+
+	for (const std::wstring &exe : enumerate_window_executables(allow_tool_windows)) {
+		const std::string name = wide_to_utf8(exe);
+		obs_property_list_add_string(property, name.c_str(), name.c_str());
+	}
+}
+
+/* Append the value picked in `pick_key` to the editable list `list_key`,
+ * skipping duplicates, then reset the dropdown. */
+bool append_picked_app(obs_data_t *settings, const char *list_key, const char *pick_key)
+{
+	const char *value = obs_data_get_string(settings, pick_key);
 	if (!value || !*value)
 		return false;
 
-	obs_data_array_t *list = obs_data_get_array(settings, "process_list");
+	obs_data_array_t *list = obs_data_get_array(settings, list_key);
 	if (!list)
 		list = obs_data_array_create();
 
@@ -511,28 +619,90 @@ bool add_process_modified(obs_properties_t *, obs_property_t *, obs_data_t *sett
 		obs_data_release(item);
 	}
 
-	obs_data_set_array(settings, "process_list", list);
+	obs_data_set_array(settings, list_key, list);
 	obs_data_array_release(list);
-	obs_data_set_string(settings, "add_process", "");
+	obs_data_set_string(settings, pick_key, "");
 	return true;
 }
 
-/* Re-populate the "add running application" list when the tool-window switch
+bool add_process_modified(obs_properties_t *, obs_property_t *, obs_data_t *settings)
+{
+	return append_picked_app(settings, "process_list", "add_process");
+}
+
+bool audio_add_process_modified(obs_properties_t *, obs_property_t *, obs_data_t *settings)
+{
+	return append_picked_app(settings, "audio_list", "audio_add_process");
+}
+
+/* Re-populate the "add running application" lists when the tool-window switch
  * flips, so processes that only own a tool window (e.g. an in-game web view
  * hosted by a helper process) become selectable without reopening properties. */
 bool allow_tool_windows_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
-	obs_property_t *add_process = obs_properties_get(props, "add_process");
-	if (add_process) {
-		obs_property_list_clear(add_process);
-		obs_property_list_add_string(add_process, obs_module_text("AddProcess.None"), "");
+	const bool allow_tool = obs_data_get_bool(settings, "allow_tool_windows");
+	populate_running_apps(obs_properties_get(props, "add_process"), allow_tool);
+	populate_running_apps(obs_properties_get(props, "audio_add_process"), allow_tool);
+	return true;
+}
 
-		const bool allow_tool = obs_data_get_bool(settings, "allow_tool_windows");
-		for (const std::wstring &exe : enumerate_window_executables(allow_tool)) {
-			const std::string name = wide_to_utf8(exe);
-			obs_property_list_add_string(add_process, name.c_str(), name.c_str());
+/* Audio options are only relevant once audio capture is on; the application
+ * list inside them is only relevant when the range is not "all". */
+bool audio_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool on = obs_data_get_bool(settings, "capture_audio");
+	const bool listed = on && obs_data_get_int(settings, "audio_mode") != 0;
+
+	obs_property_set_visible(obs_properties_get(props, "audio_mode"), on);
+	obs_property_set_visible(obs_properties_get(props, "audio_list"), listed);
+	obs_property_set_visible(obs_properties_get(props, "audio_add_process"), listed);
+	obs_property_set_visible(obs_properties_get(props, "audio_add_all"), listed);
+	return true;
+}
+
+/* One click to mirror the video application list into the audio list, so
+ * users do not have to retype names; they then delete the rows they want
+ * silent. Title filters are stripped — audio is matched per process. */
+bool audio_add_all_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	auto *s = static_cast<CompositeSource *>(data);
+	if (!s)
+		return false;
+
+	obs_data_t *settings = obs_source_get_settings(s->source);
+	obs_data_array_t *video = obs_data_get_array(settings, "process_list");
+	obs_data_array_t *audio = obs_data_array_create();
+
+	if (video) {
+		const size_t count = obs_data_array_count(video);
+		for (size_t i = 0; i < count; i++) {
+			obs_data_t *item = obs_data_array_item(video, i);
+			std::string value = obs_data_get_string(item, "value");
+			obs_data_release(item);
+
+			const size_t separator = value.find('|');
+			if (separator != std::string::npos)
+				value.resize(separator);
+
+			const size_t begin = value.find_first_not_of(" \t");
+			const size_t end = value.find_last_not_of(" \t");
+			if (begin == std::string::npos)
+				continue;
+			value = value.substr(begin, end - begin + 1);
+			if (value.empty())
+				continue;
+
+			obs_data_t *entry = obs_data_create();
+			obs_data_set_string(entry, "value", value.c_str());
+			obs_data_array_push_back(audio, entry);
+			obs_data_release(entry);
 		}
+		obs_data_array_release(video);
 	}
+
+	obs_data_set_array(settings, "audio_list", audio);
+	obs_data_array_release(audio);
+	obs_data_release(settings);
 	return true;
 }
 
@@ -565,7 +735,6 @@ obs_properties_t *pcc_get_properties(void *data)
 
 	obs_property_t *add_process = obs_properties_add_list(props, "add_process", obs_module_text("AddProcess"),
 							      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(add_process, obs_module_text("AddProcess.None"), "");
 
 	bool allow_tool_windows = false;
 	if (data) {
@@ -574,10 +743,7 @@ obs_properties_t *pcc_get_properties(void *data)
 		allow_tool_windows = obs_data_get_bool(settings, "allow_tool_windows");
 		obs_data_release(settings);
 	}
-	for (const std::wstring &exe : enumerate_window_executables(allow_tool_windows)) {
-		const std::string name = wide_to_utf8(exe);
-		obs_property_list_add_string(add_process, name.c_str(), name.c_str());
-	}
+	populate_running_apps(add_process, allow_tool_windows);
 	obs_property_set_modified_callback(add_process, add_process_modified);
 
 	obs_property_t *tool_windows =
@@ -614,6 +780,46 @@ obs_properties_t *pcc_get_properties(void *data)
 		obs_data_release(settings);
 	}
 
+	/* ---- 音频 ---- */
+	obs_property_t *audio_on =
+		obs_properties_add_bool(props, "capture_audio", obs_module_text("Audio.Capture"));
+	obs_property_set_long_description(audio_on, obs_module_text("Audio.Capture.Tooltip"));
+	obs_property_set_modified_callback(audio_on, audio_modified);
+
+	obs_property_t *audio_mode =
+		obs_properties_add_list(props, "audio_mode", obs_module_text("Audio.Range"),
+					OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(audio_mode, obs_module_text("Audio.Range.All"), 0);
+	obs_property_list_add_int(audio_mode, obs_module_text("Audio.Range.Only"), 1);
+	obs_property_list_add_int(audio_mode, obs_module_text("Audio.Range.Except"), 2);
+	obs_property_set_modified_callback(audio_mode, audio_modified);
+
+	obs_property_t *audio_list =
+		obs_properties_add_editable_list(props, "audio_list", obs_module_text("Audio.Apps"),
+						 OBS_EDITABLE_LIST_TYPE_STRINGS, nullptr, nullptr);
+	obs_property_set_long_description(audio_list, obs_module_text("Audio.Apps.Tooltip"));
+
+	obs_property_t *audio_add_process =
+		obs_properties_add_list(props, "audio_add_process", obs_module_text("Audio.AddProcess"),
+					OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	populate_running_apps(audio_add_process, allow_tool_windows);
+	obs_property_set_modified_callback(audio_add_process, audio_add_process_modified);
+
+	obs_property_t *audio_add = obs_properties_add_button2(
+		props, "audio_add_all", obs_module_text("Audio.AddAll"), audio_add_all_clicked, data);
+	obs_property_set_long_description(audio_add, obs_module_text("Audio.AddAll.Tooltip"));
+
+	obs_property_set_visible(obs_properties_get(props, "audio_mode"), false);
+	obs_property_set_visible(obs_properties_get(props, "audio_list"), false);
+	obs_property_set_visible(obs_properties_get(props, "audio_add_process"), false);
+	obs_property_set_visible(obs_properties_get(props, "audio_add_all"), false);
+	if (data) {
+		auto *s = static_cast<CompositeSource *>(data);
+		obs_data_t *settings = obs_source_get_settings(s->source);
+		audio_modified(props, audio_on, settings);
+		obs_data_release(settings);
+	}
+
 	return props;
 }
 
@@ -624,7 +830,8 @@ void register_composite_source()
 	obs_source_info info = {};
 	info.id = "selective_fullscreen_plus";
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_SRGB;
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW |
+			    OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_SRGB;
 	info.get_name = pcc_get_name;
 	info.create = pcc_create;
 	info.destroy = pcc_destroy;

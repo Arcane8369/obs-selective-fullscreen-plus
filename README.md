@@ -26,7 +26,7 @@ deliberately leaves out. Full credit and GPL-2.0 obligations are described under
 | Built against | OBS 31.1.1 | **OBS 33.0.1** (API used is stable across 30+) |
 | Build system | obs-plugintemplate bootstrap (downloads deps) | **out-of-tree** — links against your installed OBS |
 | Per-session frame diagnostic | — | **first frame size + non-black ratio** in the log |
-| Audio capture | — | **planned, not implemented yet** |
+| Audio capture | — | **per-application**, with a per-app switch |
 
 Because the source id differs, both plugins can be installed side by side and appear as two separate sources in
 OBS. Nothing upstream does is changed for existing users.
@@ -97,11 +97,11 @@ identical to upstream.
 - Captures are capped at 32 simultaneous windows.
 - **Tool windows may surprise you:** with the option on and a whole game process selected, the game's *other* tool
   windows become eligible too. Narrow the selection with `exe|title` if something unwanted appears.
-- **Audio is not implemented yet.** The source is video-only; see [Status](#status).
+- **Audio is captured per process**: windows of the same process cannot be separated, so the `exe|title` filter does not apply to audio.
 
 ## Installation
 
-Download the archive from [Releases](https://github.com/Arcane8369/obs-selective-fullscreen/releases) — the
+Download the archive from [Releases](https://github.com/Arcane8369/obs-selective-fullscreen-plus/releases) — the
 current release is an **unstable pre-release** — and extract it into OBS's plugin search path, then restart OBS:
 
 ```
@@ -120,7 +120,7 @@ Portable OBS uses `<OBS>\plugins\obs-selective-fullscreen-plus\` with the same l
 Verify it loaded via **Help → Log Files → View Current Log**:
 
 ```
-[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.3.0)
+[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.4.0)
 ```
 
 Uninstalling is just deleting that one folder — no registry entries, no services, no drivers.
@@ -141,6 +141,11 @@ Add **Sources → + → Selective Fullscreen+**, then configure:
 | **Fit layout to canvas (keep window pixel size)** | Off | Report the source at canvas size and remap window positions proportionally while keeping native pixel size. Reveals the three options below. |
 | **Shrink windows larger than the canvas** | On | In the mode above: scale oversized windows down instead of clipping them. |
 | **Target width / height** | 0 (auto) | In the mode above: the canvas size to map into; `0` = OBS base resolution. |
+| **Capture audio** | **Off** | *(new)* Capture the sound of the selected applications. Windows only offers per-process loopback, so the unit is an **application**, not a window: every window of one process shares a single audio stream. |
+| **Audio from** | All selected apps | *(new)* `All selected applications` / `Only these applications` / `All except these`; combined with the list below it expresses which apps are audible. |
+| **Audio applications** | *(empty)* | *(new)* One application per line, same syntax as above. **The `\|title` part is ignored here** — audio is captured per process, so a single window cannot be filtered out. |
+| **Add running application** | — | *(new)* Lists every process that owns a visible window; picking one appends it to the audio list above. |
+| **Copy applications from the list above** | — | *(new)* Fills the audio list with the video list in one click; delete the rows you want silent. |
 
 ### Example: a game plus its web UI overlay
 
@@ -174,7 +179,7 @@ git clone --depth 1 --branch 33.0.1 https://github.com/obsproject/obs-studio.git
 ### Build steps
 
 ```powershell
-git clone https://github.com/Arcane8369/obs-selective-fullscreen.git
+git clone https://github.com/Arcane8369/obs-selective-fullscreen-plus.git
 cd obs-selective-fullscreen
 
 cmake --preset release                # generates obs.lib from your obs.dll
@@ -196,7 +201,7 @@ The plugin is linked with a **static CRT (`/MT`)** so it never depends on a spec
 To produce a distributable archive:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.3.0-unstable.1
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.4.0-unstable.1
 ```
 
 The zip lands in `release/` and unpacks to the `bin\64bit` + `data\locale` layout shown above.
@@ -236,12 +241,13 @@ cmake --build build/release --config Release --target window-probe
 
 | Item | State |
 |---|---|
-| **First release `0.3.0-unstable.1`** | ✅ published as a pre-release |
+| **`0.3.0-unstable.1`** | ✅ first release (pre-release): tool window support |
+| **`0.4.0-unstable.1`** | ✅ per-application audio capture |
 | Tool window support | ✅ implemented and verified against a real game UI window |
 | OBS 33.0.1 build | ✅ implemented (out-of-tree, static CRT) |
 | Per-session frame diagnostic | ✅ implemented |
 | Chinese localization | ✅ added |
-| **Audio capture (process loopback, all selected apps)** | ⬜ **not implemented** |
+| Audio capture (process loopback, per-app switch) | ✅ implemented, verified with a real waveform |
 | Long-run stability (hours, handle/memory growth) | ⬜ not measured |
 
 The design for audio is written down in [`docs/plan-toolwindow-audio.md`](docs/plan-toolwindow-audio.md):
@@ -255,7 +261,7 @@ This project is a fork of **[bogenpirat/obs-selective-fullscreen](https://github
 by **Julian**, which remains the origin of the compositing architecture, the window tracker and the WGC capture
 wrapper. Those files keep their original copyright headers.
 
-Modifications in this fork (tool window support, build system, diagnostics, localization, audio in progress) are
+Modifications in this fork (tool window support, build system, diagnostics, localization, audio capture) are
 made by **Arcane** and are released under the same license.
 
 ## License

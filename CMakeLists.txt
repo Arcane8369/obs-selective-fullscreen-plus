@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 project(obs-selective-fullscreen-plus
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Selective Fullscreen+ - OBS 选择性全屏合成源，支持工具窗口与进程音频"
     LANGUAGES C CXX
 )
@@ -44,6 +44,12 @@ add_library(${PROJECT_NAME} MODULE
     src/window-tracker.h
     src/wgc-capture.cpp
     src/wgc-capture.h
+    src/audio-mixer.cpp
+    src/audio-mixer.h
+    src/audio-targets.cpp
+    src/audio-targets.h
+    src/process-audio.cpp
+    src/process-audio.h
     "${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
 )
 
@@ -74,6 +80,8 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     dwmapi
     ole32
     windowsapp             # WinRT / WGC
+    mmdevapi               # ActivateAudioInterfaceAsync（WASAPI 进程回环）
+    propsys                # PROPVARIANT
 )
 
 set_target_properties(${PROJECT_NAME} PROPERTIES
@@ -152,6 +160,35 @@ add_executable(window-probe EXCLUDE_FROM_ALL tests/window-probe.cpp)
 target_compile_definitions(window-probe PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(window-probe PRIVATE /utf-8 /W3)
 target_link_libraries(window-probe PRIVATE user32)
+
+# 应用名 → 进程解析的独立验证：不依赖 OBS、不碰 WASAPI，
+# 用「自己派生自己」造出确定的父子同名进程来验证根 PID 归约
+add_executable(audio-targets-test EXCLUDE_FROM_ALL
+    tests/audio-targets-test.cpp
+    src/audio-targets.cpp
+)
+target_include_directories(audio-targets-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(audio-targets-test PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(audio-targets-test PRIVATE /utf-8 /W3 /Zc:__cplusplus /std:c++20)
+
+# 进程回环本身的验证：需要链接 libobs（只为 blog 与 speaker_layout），
+# 运行时要把 OBS 的 bin/64bit 放进 PATH 以找到 obs.dll
+add_executable(audio-loopback-test EXCLUDE_FROM_ALL
+    tests/audio-loopback-test.cpp
+    src/process-audio.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
+)
+target_include_directories(audio-loopback-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_compile_definitions(audio-loopback-test PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(audio-loopback-test PRIVATE /utf-8 /W3 /Zc:__cplusplus /std:c++20)
+target_link_libraries(audio-loopback-test PRIVATE OBS::libobs ole32 mmdevapi propsys)
+
+# plugin-support.c 由 configure_file 生成，自测程序直接用同一份
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/plugin-support.c"
+    PROPERTIES GENERATED TRUE)
 
 message(STATUS "----------------------------------------------------------")
 message(STATUS "Selective Fullscreen+ ${PROJECT_VERSION}")
