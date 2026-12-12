@@ -117,7 +117,7 @@ C:\ProgramData\obs-studio\plugins\
 在 **帮助 → 日志文件 → 查看当前日志** 中确认加载成功：
 
 ```
-[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.4.0)
+[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.3.0)
 ```
 
 卸载就是删掉那一个目录——没有注册表项、没有服务、没有驱动。
@@ -195,7 +195,7 @@ cmake --preset release -DOBS_INSTALL_DIR="D:/.../OBS Studio" -DOBS_SOURCE_DIR="D
 打包发布用：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.4.0-unstable.1
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.3.0-unstable.2
 ```
 
 产物在 `release/`，解压即得到上面那套 `bin\64bit` + `data\locale` 结构。
@@ -237,7 +237,7 @@ cmake --build build/release --config Release --target window-probe
 | 项 | 状态 |
 |---|---|
 | **`0.3.0-unstable.1`** | ✅ 首个版本（pre-release）：工具窗口支持 |
-| **`0.4.0-unstable.1`** | ✅ 按应用采集音频 |
+| **`0.3.0-unstable.2`** | ✅ 按应用采集音频 |
 | 工具窗口支持 | ✅ 已实现，并对真实游戏界面窗口验证通过 |
 | OBS 33.0.1 构建 | ✅ 已实现（out-of-tree，静态 CRT） |
 | 会话首帧诊断 | ✅ 已实现 |

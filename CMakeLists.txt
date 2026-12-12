@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 project(obs-selective-fullscreen-plus
-    VERSION 0.4.0
+    VERSION 0.3.0
     DESCRIPTION "Selective Fullscreen+ - OBS 选择性全屏合成源，支持工具窗口与进程音频"
     LANGUAGES C CXX
 )

@@ -120,7 +120,7 @@ Portable OBS uses `<OBS>\plugins\obs-selective-fullscreen-plus\` with the same l
 Verify it loaded via **Help → Log Files → View Current Log**:
 
 ```
-[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.4.0)
+[obs-selective-fullscreen-plus] plugin loaded successfully (version 0.3.0)
 ```
 
 Uninstalling is just deleting that one folder — no registry entries, no services, no drivers.
@@ -201,7 +201,7 @@ The plugin is linked with a **static CRT (`/MT`)** so it never depends on a spec
 To produce a distributable archive:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.4.0-unstable.1
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.3.0-unstable.2
 ```
 
 The zip lands in `release/` and unpacks to the `bin\64bit` + `data\locale` layout shown above.
